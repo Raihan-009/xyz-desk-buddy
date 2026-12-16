@@ -1,10 +1,10 @@
 # Desk Buddy
 
-A small desk companion built on an ESP32-S3. A colour screen shows what is playing on Spotify (album cover, title, artist, progress), and a second screen is a face whose mood changes with each song.
+A small desk companion built on an ESP32-S3. A colour screen shows what is playing on Spotify (album cover, title, artist, progress), and a second screen is a face whose mood changes with each song. When the music stops, it turns into a desk clock.
 
 The audio keeps playing on your phone or laptop. The buddy only reads the playback state from Spotify over Wi-Fi and draws it.
 
-> **Status:** both displays and the Spotify link work. The volume knob and touch controls are planned but not wired yet.
+> **Status:** both displays, the Spotify link and the idle clock work. The volume knob and touch controls are planned but not wired yet.
 
 ## Contents
 
@@ -15,6 +15,7 @@ The audio keeps playing on your phone or laptop. The buddy only reads the playba
 - [Wiring](#wiring)
 - [Setup](#setup)
 - [Face moods](#face-moods)
+- [Idle clock](#idle-clock)
 - [Troubleshooting](#troubleshooting)
 - [Known limits](#known-limits)
 - [Roadmap](#roadmap)
@@ -25,8 +26,8 @@ The audio keeps playing on your phone or laptop. The buddy only reads the playba
 
 | Screen | Shows |
 |---|---|
-| 2.4" colour TFT | Album cover (150 × 150), song title, artist, play/pause state, progress bar and times. The progress bar takes its colour from the cover. |
-| 1.3" OLED | An animated face. Its mood is picked per song; it goes sleepy when playback is paused or nothing is playing. |
+| 2.4" colour TFT | Album cover (150 × 150), song title, artist, play/pause state, progress bar and times. The progress bar takes its colour from the cover. With no music, a clock and the date. |
+| 1.3" OLED | An animated face. Its mood is picked per song. It reacts to new songs, looks around now and then, and sleeps when playback is paused or nothing is playing. |
 
 ## System diagram
 
@@ -40,7 +41,7 @@ flowchart LR
 
     subgraph Buddy["Desk Buddy"]
         E["ESP32-S3 N16R8<br/>Wi-Fi, firmware"]
-        T["2.4 in TFT, ILI9341<br/>cover, title, progress"]
+        T["2.4 in TFT, ILI9341<br/>cover, title, progress, clock"]
         O["1.3 in OLED<br/>face and moods"]
     end
 
@@ -66,7 +67,7 @@ sequenceDiagram
 
     B->>A: Refresh token
     A-->>B: Access token, valid 1 hour
-    loop Every 3 s while playing, 8 s when idle
+    loop Every 3 s with a track, 8 s when nothing is playing
         B->>W: What is currently playing?
         W-->>B: Track, artist, progress, cover URL
         alt Track changed
@@ -74,17 +75,17 @@ sequenceDiagram
             C-->>B: Image
             Note over B: Decode at half size, draw on TFT,<br/>read average colour, pick a mood
         end
-        Note over B: Update progress bar and face
+        Note over B: Update progress bar or clock, and face
     end
 ```
 
 Step by step:
 
-1. **Boot.** The board joins Wi-Fi and exchanges its stored refresh token for a one-hour access token.
+1. **Boot.** The board joins Wi-Fi and exchanges its stored refresh token for a one-hour access token. It also starts fetching the time from the internet (NTP).
 2. **Poll.** It asks Spotify what is playing. Between polls the progress bar is advanced locally, so it moves smoothly.
 3. **Track change.** The title and artist are drawn first, then the cover is downloaded and decoded straight onto the TFT.
 4. **Mood.** While the cover is decoded, its average colour is measured. That colour and a few title keywords choose the face (see [Face moods](#face-moods)).
-5. **Idle.** If nothing is playing, the TFT shows a short message, the face sleeps, and polling slows down.
+5. **Idle.** If nothing is playing, or a song stays paused for 5 minutes, the TFT shows a clock and the face sleeps (see [Idle clock](#idle-clock)). When nothing is playing, polling slows down.
 6. **Errors.** An expired token is refreshed automatically. If Spotify rate-limits the device, it waits for the time Spotify asks for.
 
 ### Firmware building blocks
@@ -95,7 +96,7 @@ Step by step:
 | OLED drawing | U8g2 |
 | JPEG decoding | JPEGDEC |
 | JSON parsing | ArduinoJson 7 |
-| Wi-Fi and HTTPS | Arduino-ESP32 core |
+| Wi-Fi, HTTPS and internet time | Arduino-ESP32 core |
 
 ## Hardware
 
@@ -252,7 +253,11 @@ cp src/secrets.example.h src/secrets.h
 
 If a secret is ever exposed, reset the client secret in the Spotify dashboard, run the login script again, and change your Wi-Fi password if that was exposed too.
 
-### 5. Build and upload
+### 5. Set your time zone
+
+The idle clock is set to Asia/Dhaka. If you live elsewhere, change `TZ_INFO` near the top of `src/main.cpp`; see [Idle clock](#idle-clock) for examples.
+
+### 6. Build and upload
 
 1. Connect the board through the USB-C port labelled **UART** or **COM**.
 2. In VS Code, click the **Upload** arrow in the PlatformIO status bar.
@@ -294,6 +299,47 @@ Spotify does not give new apps a song's energy or mood data, so the face is a gu
 
 The rules live in one function, `pickMood`, and are easy to change. The serial monitor prints the colour reading and the chosen mood for every track.
 
+### Reactions
+
+Short animations briefly replace the mood face:
+
+| When | Face |
+|---|---|
+| A new track starts loading | Looks down at the TFT, then surprised |
+| Playback resumes | Eyes open |
+| Playback pauses or stops | Eyes close |
+| Now and then while music plays | Looks left and right, blinks, then peeks down |
+
+## Idle clock
+
+When there is no music, Desk Buddy turns into a desk clock. The TFT shows the current time in large digits with the date underneath, and the face goes to sleep.
+
+The clock appears when:
+
+- Spotify reports that nothing is playing, or
+- a song has been paused for 5 minutes.
+
+When playback starts again, the face wakes up and the album cover and track details return, usually within 10 seconds.
+
+Time comes from the internet (NTP) over Wi-Fi, so there is no clock to set and it stays accurate. The display updates once a minute.
+
+The settings are near the top of `src/main.cpp`:
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `TZ_INFO` | `"<+06>-6"` | Time zone (Asia/Dhaka) |
+| `CLOCK_24H` | `false` | `false` = 6:05 PM, `true` = 18:05 |
+| `PAUSE_TO_CLOCK_MS` | 5 minutes | Pause length before the clock takes over |
+
+`TZ_INFO` uses the POSIX format, where the sign is reversed: UTC+6 is written `-6`. Some examples:
+
+| Place | `TZ_INFO` |
+|---|---|
+| UTC | `"UTC0"` |
+| India | `"IST-5:30"` |
+| UK | `"GMT0BST,M3.5.0/1,M10.5.0"` |
+| US Eastern | `"EST5EDT,M3.2.0,M11.1.0"` |
+
 ## Troubleshooting
 
 | Symptom | Likely cause and fix |
@@ -301,8 +347,10 @@ The rules live in one function, `pickMood`, and are easy to change. The serial m
 | "Wi-Fi failed" on the TFT | Wrong name or password, or a 5 GHz-only network |
 | "Spotify login failed" | See the serial monitor. `invalid_client`: wrong ID or secret. `invalid_grant`: refresh token wrong, cut off, or expired; run the login script again. |
 | HTTP 403 in the serial monitor | Add your Spotify account under **User Management** in the dashboard app |
-| "Nothing playing" while music plays | Different Spotify account, or a private session |
-| OLED image shifted, or a noisy strip on one edge | The module is an SH1106; switch the display constructor in the code |
+| Clock says "Nothing playing on Spotify" while music plays | Different Spotify account, or a private session |
+| OLED image shifted, or a noisy strip on one edge | The module is an SH1106; in `src/main.cpp`, replace `U8G2_SSD1306_128X64_NONAME_F_HW_I2C` with `U8G2_SH1106_128X64_NONAME_F_HW_I2C` |
+| Clock shows the wrong hour | Set `TZ_INFO` to your time zone |
+| Stuck on "clock is syncing..." | The network may be blocking internet time (NTP, UDP port 123) |
 | OLED stays black | SDA and SCK swapped, or a loose wire |
 | TFT is white | Backlight is on but data is not arriving; check CS, DC, RESET, SDI, SCK |
 | TFT is black | No backlight power; check LED and VCC |
@@ -318,6 +366,8 @@ The rules live in one function, `pickMood`, and are easy to change. The serial m
 - **Secrets are compiled in.** Changing Wi-Fi or tokens means editing `secrets.h` and uploading again.
 - **Refresh tokens expire.** Spotify requires logging in again after about six months; rerun the login script.
 - **Depends on Spotify's developer rules.** The app runs in development mode, which is limited to a handful of users, and the API terms can change.
+- **Blocky clock digits.** The clock uses the built-in font scaled up.
+- **Backlight always at full brightness.** It is wired straight to 3.3 V, so the clock does not dim at night.
 - **Podcasts and local files** show a placeholder title and no cover.
 
 ## Roadmap
@@ -327,7 +377,9 @@ The rules live in one function, `pickMood`, and are easy to change. The serial m
 - [ ] Run networking on the second core so the face never pauses
 - [ ] Verify TLS certificates
 - [ ] Wi-Fi and token setup page, so no secrets are compiled in
-- [ ] Backlight dimming and a night clock
+- [x] Idle clock
+- [ ] Backlight dimming at night
+- [ ] Smoother clock digits
 - [ ] Font support for more scripts
 - [ ] 3D-printed shell
 

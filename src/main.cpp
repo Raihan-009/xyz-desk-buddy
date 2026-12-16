@@ -1,4 +1,4 @@
-// Desk buddy - stage 3: album cover on the TFT, face mood picked from the cover
+// Desk buddy - stage 5: album cover, mood faces, look-around eyes, reactions, idle clock
 #include <Arduino.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
@@ -32,8 +32,13 @@
 #define BAR_W     292
 #define MAX_ART_BYTES 150000
 
+// ---------- idle clock ----------
+#define TZ_INFO          "<+06>-6"        // Asia/Dhaka, UTC+6, no daylight saving
+#define CLOCK_24H        false            // true = 18:05, false = 6:05 PM
+#define PAUSE_TO_CLOCK_MS (5UL * 60 * 1000)   // show the clock after 5 minutes on pause
+
 Adafruit_ILI9341 tft(&SPI, TFT_DC, TFT_CS, TFT_RST);
-U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);   // for an SH1106 module use U8G2_SH1106_128X64_NONAME_F_HW_I2C
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0, U8X8_PIN_NONE);   // use the SH1106 line if that is what worked for you
 JPEGDEC jpeg;
 
 // ---------- moods ----------
@@ -54,8 +59,20 @@ struct NowPlaying {
   uint16_t accent = ILI9341_GREEN;
 } now;
 
+bool     clockMode = false;            // TFT is showing the clock instead of a track
+uint32_t pausedSince = 0;
+
 // colour statistics gathered while the cover is decoded
 uint32_t sumR, sumG, sumB, sumN;
+
+// ---------- face reactions ----------
+// A reaction is a short animation that temporarily replaces the mood face.
+enum Reaction { NONE, SURPRISED, LOOK_DOWN, WAKE_UP, DOZE_OFF };
+Reaction reaction = NONE;
+uint32_t reactionStart = 0, reactionMs = 0;
+uint32_t nextGlanceAt = 8000;          // millis() of the next look-around
+
+void react(Reaction r, uint32_t ms) { reaction = r; reactionStart = millis(); reactionMs = ms; }
 
 // ---------- helpers ----------
 String asciiOnly(const char* s) {
@@ -106,6 +123,60 @@ void status(const char* line1, const char* line2 = "") {
   tft.setTextColor(ILI9341_LIGHTGREY);
   tft.setCursor(14, 124);  tft.print(line2);
   Serial.printf("%s %s\n", line1, line2);
+}
+
+// ---------- idle clock ----------
+// force = redraw now; otherwise only when the minute changes
+void drawClock(bool force) {
+  static int lastMin = -1;
+  if (force) lastMin = -1;
+
+  struct tm tmNow;
+  if (!getLocalTime(&tmNow, 10)) {                 // time not synced yet
+    if (force) status("Nothing playing", "clock is syncing...");
+    return;
+  }
+  if (tmNow.tm_min == lastMin) return;
+  lastMin = tmNow.tm_min;
+
+  char timeStr[8], dateStr[24];
+  int hour = tmNow.tm_hour;
+  const char* suffix = "";
+  if (!CLOCK_24H) {
+    suffix = hour >= 12 ? "PM" : "AM";
+    hour = hour % 12;
+    if (hour == 0) hour = 12;
+  }
+  snprintf(timeStr, sizeof(timeStr), CLOCK_24H ? "%02d:%02d" : "%d:%02d", hour, tmNow.tm_min);
+  strftime(dateStr, sizeof(dateStr), "%a, %d %b %Y", &tmNow);
+
+  tft.fillScreen(ILI9341_BLACK);
+  tft.setTextWrap(false);
+
+  int timeW = strlen(timeStr) * 48;                // size 8 characters are 48 px wide
+  int x = (320 - timeW) / 2 - (CLOCK_24H ? 0 : 16);
+  tft.setTextSize(8);
+  tft.setTextColor(ILI9341_WHITE);
+  tft.setCursor(x, 52);
+  tft.print(timeStr);
+
+  if (!CLOCK_24H) {
+    tft.setTextSize(2);
+    tft.setTextColor(ILI9341_LIGHTGREY);
+    tft.setCursor(x + timeW + 6, 94);
+    tft.print(suffix);
+  }
+
+  tft.setTextSize(2);
+  tft.setTextColor(ILI9341_GREEN);
+  tft.setCursor((320 - (int)strlen(dateStr) * 12) / 2, 142);
+  tft.print(dateStr);
+
+  tft.setTextSize(1);
+  tft.setTextColor(ILI9341_DARKGREY);
+  const char* note = now.hasTrack ? "Paused on Spotify" : "Nothing playing on Spotify";
+  tft.setCursor((320 - (int)strlen(note) * 6) / 2, 212);
+  tft.print(note);
 }
 
 // ---------- mood from the cover ----------
@@ -228,7 +299,7 @@ void drawText() {
 }
 
 void drawProgress() {
-  if (!now.hasTrack || now.durationMs == 0) return;
+  if (clockMode || !now.hasTrack || now.durationMs == 0) return;
   uint32_t p = now.progressMs + (now.playing ? millis() - now.stampedAt : 0);
   if (p > now.durationMs) p = now.durationMs;
   int w = (int)((float)BAR_W * p / now.durationMs);
@@ -270,10 +341,81 @@ void note(int x, int y) {
   oled.drawLine(x + 3, y - 12, x + 8, y - 9);
 }
 
+// open eyes with dark pupils shifted by (px, py)
+void pupilEyes(int px, int py) {
+  for (int cx : {40, 88}) {
+    oled.drawRBox(cx - 14, 12, 28, 32, 9);
+    erase(true);  oled.drawDisc(cx + px, 28 + py, 6);  erase(false);
+  }
+}
+
+// eyes at a given openness: h = 4 (shut) to 32 (fully open)
+void lidEyes(int h) {
+  h = constrain(h, 4, 32);
+  int r = min(8, h / 2);
+  oled.drawRBox(26, 28 - h / 2, 28, h, r);
+  oled.drawRBox(74, 28 - h / 2, 28, h, r);
+}
+
 void drawFace(uint32_t f) {
-  Mood m = (now.hasTrack && now.playing) ? now.mood : SLEEPY;
-  int bob = (f / 3) % 2 ? 0 : 2;
+  uint32_t t = millis();
   oled.clearBuffer();
+
+  // 1. a reaction in progress wins over everything else
+  if (reaction != NONE) {
+    uint32_t e = t - reactionStart;
+    if (e < reactionMs) {
+      switch (reaction) {
+        case SURPRISED:                               // new song: wide eyes, "o" mouth
+          for (int cx : {40, 88}) {
+            oled.drawDisc(cx, 26, 13);
+            erase(true);  oled.drawDisc(cx, 26, 10);  erase(false);
+            oled.drawDisc(cx, 26, 4);
+          }
+          oled.drawDisc(64, 53, 5);
+          erase(true);  oled.drawDisc(64, 53, 3);  erase(false);
+          break;
+        case LOOK_DOWN:                               // watching the cover load below
+          pupilEyes(0, 9);
+          oled.drawHLine(58, 52, 12);
+          break;
+        case WAKE_UP:                                 // eyelids open
+          lidEyes(4 + (int)(28UL * e / reactionMs));
+          oled.drawHLine(58, 52, 12);
+          break;
+        case DOZE_OFF:                                // eyelids close
+          lidEyes(32 - (int)(28UL * e / reactionMs));
+          oled.drawHLine(58, 52, 12);
+          break;
+        default: break;
+      }
+      oled.sendBuffer();
+      return;
+    }
+    reaction = NONE;
+    nextGlanceAt = t + random(6000, 12000);           // no glance right after a reaction
+  }
+
+  bool active = now.hasTrack && now.playing;
+
+  // 2. every so often: look left, look right, blink, peek down at the big screen
+  if (active && (int32_t)(t - nextGlanceAt) >= 0) {
+    uint32_t e = t - nextGlanceAt;
+    if (e < 3000) {
+      if (e > 1650 && e < 1800) lidEyes(4);           // blink between looks
+      else if (e < 850)         pupilEyes(-7, 0);     // left
+      else if (e < 1650)        pupilEyes(7, 0);      // right
+      else                      pupilEyes(0, 9);      // down
+      smile();
+      oled.sendBuffer();
+      return;
+    }
+    nextGlanceAt = t + random(9000, 16000);
+  }
+
+  // 3. otherwise the mood face for this song
+  Mood m = active ? now.mood : SLEEPY;
+  int bob = (f / 3) % 2 ? 0 : 2;
   switch (m) {
     case HAPPY:
       arcEyes(bob);  smile();
@@ -362,8 +504,11 @@ uint32_t pollSpotify() {
   if (code == 204) {
     http.end();
     if (now.hasTrack || now.id != "-") {
+      if (now.hasTrack && now.playing) react(DOZE_OFF, 1500);
       now.hasTrack = false;  now.playing = false;  now.id = "-";
-      status("Nothing playing", "start a song on Spotify");
+      Serial.println("Nothing playing, showing the clock");
+      clockMode = true;
+      drawClock(true);
     }
     return 8000;
   }
@@ -398,8 +543,9 @@ uint32_t pollSpotify() {
 
   bool   playing      = doc["is_playing"] | false;
   String id           = doc["item"]["id"] | "";
-  bool   trackChanged = (id != now.id) || !now.hasTrack;
+  bool   trackChanged = (id != now.id) || !now.hasTrack || (clockMode && playing);
   bool   stateChanged = (playing != now.playing);
+  if (trackChanged || stateChanged) pausedSince = millis();
 
   now.playing    = playing;
   now.progressMs = doc["progress_ms"] | 0;
@@ -408,6 +554,7 @@ uint32_t pollSpotify() {
   now.hasTrack   = true;
 
   if (trackChanged) {
+    clockMode  = false;
     now.id     = id;
     now.title  = id.isEmpty() ? String("Podcast or local file") : asciiOnly(doc["item"]["name"]);
     now.artist = asciiOnly(doc["item"]["artists"][0]["name"]);
@@ -426,12 +573,16 @@ uint32_t pollSpotify() {
     tft.drawRect(ART_X, ART_Y, ART_SIZE, ART_SIZE, ILI9341_DARKGREY);
     now.accent = ILI9341_GREEN;
     drawText();                       // text first, so something shows while the cover loads
+    react(LOOK_DOWN, 6000);           // eyes look down at the TFT while the cover downloads
+    drawFace(0);
     showCover(now.artUrl);
     pickMood();
+    react(SURPRISED, 1300);           // then a quick "ooh, new song"
     drawText();                       // again, now with the cover's colour and mood
     tft.fillRect(BAR_X, BAR_Y, BAR_W, 6, ILI9341_DARKGREY);
   } else if (stateChanged) {
-    drawText();
+    react(playing ? WAKE_UP : DOZE_OFF, playing ? 1200 : 1500);
+    if (!clockMode) drawText();
   }
   drawProgress();
   return 3000;
@@ -465,6 +616,9 @@ void setup() {
   }
   Serial.printf("Wi-Fi connected, IP %s\n", WiFi.localIP().toString().c_str());
 
+  // get the time from the internet for the idle clock
+  configTzTime(TZ_INFO, "pool.ntp.org", "time.google.com");
+
   // TEST ONLY: skips checking the TLS certificates. Replaced before the final build.
   apiTls.setInsecure();
   artTls.setInsecure();
@@ -480,6 +634,15 @@ void loop() {
     if (WiFi.status() == WL_CONNECTED) nextPoll = millis() + pollSpotify();
     else { status("Wi-Fi lost", "reconnecting"); WiFi.reconnect(); nextPoll = millis() + 5000; }
   }
-  if ((int32_t)(t - nextBar) >= 0)  { drawProgress();     nextBar  = t + 1000; }
+  if ((int32_t)(t - nextBar) >= 0) {
+    // paused for a while: swap the track screen for the clock
+    if (!clockMode && now.hasTrack && !now.playing && millis() - pausedSince > PAUSE_TO_CLOCK_MS) {
+      clockMode = true;
+      drawClock(true);
+    }
+    if (clockMode) drawClock(false);
+    else           drawProgress();
+    nextBar = t + 1000;
+  }
   if ((int32_t)(t - nextFace) >= 0) { drawFace(frame++);  nextFace = t + 150;  }
 }
